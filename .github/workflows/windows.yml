@@ -1,6 +1,10 @@
 name: Windows
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -46,14 +50,56 @@ jobs:
           restore-keys: |
             ccache-${{ runner.os }}-${{ matrix.test }}-
       - run: |
-          sudo apt-get install -qq ccache
+          sudo apt-get install -qq ccache zip
           echo "PATH=/usr/lib/ccache:$PATH" >> $GITHUB_ENV
           ccache -z
       - uses: ./.github/actions/default
       - run: ccache -s
+      - name: Package Windows binaries
+        run: |
+          INSTALL_DIR="$RUNNER_TEMP/strongswan-${{ matrix.test }}"
+          make DESTDIR="$INSTALL_DIR" install
+          ARCHIVE="strongswan-windows-${{ matrix.test }}-${{ github.run_number }}.zip"
+          cd "$INSTALL_DIR"
+          zip -r "$GITHUB_WORKSPACE/$ARCHIVE" .
+          echo "ARCHIVE=$GITHUB_WORKSPACE/$ARCHIVE" >> $GITHUB_ENV
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: strongswan-windows-${{ matrix.test }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
       - if: ${{ failure() }}
         uses: actions/upload-artifact@v4
         with:
           name: Logs ${{ github.job }}
           path: config.log
           retention-days: 5
+
+  release:
+    needs: cross-compile
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: strongswan-windows-*
+          path: release
+          merge-multiple: true
+      - name: Prepare release metadata
+        id: release_meta
+        run: |
+          TAG="windows-build-${GITHUB_RUN_NUMBER}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "name=Windows build ${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "body=Automated Windows cross-compiled binaries for ${GITHUB_SHA}." >> "$GITHUB_OUTPUT"
+      - name: Publish Windows release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: ${{ steps.release_meta.outputs.name }}
+          body: ${{ steps.release_meta.outputs.body }}
+          files: release/*.zip
